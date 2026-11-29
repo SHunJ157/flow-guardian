@@ -35,6 +35,20 @@ func bootTime() -> Double {
 struct PlanSettings: Codable {
     var monthlyMB: Double = 12000
     var resetDay: Int = 25
+    var notifyAlerts: Bool = true      // 用量警告通知
+    var dailyReminder: Bool = false    // 每日提醒
+    var reminderHour: Int = 21         // 每日提醒時間（小時）
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        monthlyMB = try c.decodeIfPresent(Double.self, forKey: .monthlyMB) ?? 12000
+        resetDay = try c.decodeIfPresent(Int.self, forKey: .resetDay) ?? 25
+        notifyAlerts = try c.decodeIfPresent(Bool.self, forKey: .notifyAlerts) ?? true
+        dailyReminder = try c.decodeIfPresent(Bool.self, forKey: .dailyReminder) ?? false
+        reminderHour = try c.decodeIfPresent(Int.self, forKey: .reminderHour) ?? 21
+    }
 }
 
 struct TrafficStore: Codable {
@@ -45,6 +59,7 @@ struct TrafficStore: Codable {
     var opening: [String: Double] = [:]   // 週期起始日 -> 開始統計前已用／校正量
     var quotas: [String: Double] = [:]    // 日期 -> 當天額度快照
     var appUsage: [String: [String: Double]] = [:]   // 日期 -> { App 名稱: 手動輸入的 MB }（明細）
+    var sentAlerts: [String] = []          // 已發過的警告通知（"日期#種類"），避免重複通知
 
     init() {}
 
@@ -58,6 +73,7 @@ struct TrafficStore: Codable {
         opening = try c.decodeIfPresent([String: Double].self, forKey: .opening) ?? [:]
         quotas = try c.decodeIfPresent([String: Double].self, forKey: .quotas) ?? [:]
         appUsage = try c.decodeIfPresent([String: [String: Double]].self, forKey: .appUsage) ?? [:]
+        sentAlerts = try c.decodeIfPresent([String].self, forKey: .sentAlerts) ?? []
     }
 
     // 週期內已用 = 校正量 + 各日用量（日期字串可直接比大小）

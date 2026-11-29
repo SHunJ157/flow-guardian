@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 收起鍵盤（同時會讓輸入框失去焦點，觸發儲存）
 func hideKeyboard() {
@@ -36,6 +37,7 @@ enum WarnLevel { case red, orange }
 
 struct AppWarning: Identifiable {
     let id = UUID()
+    let key: String        // 通知用的種類代碼
     let level: WarnLevel
     let title: String
     let detail: String
@@ -68,21 +70,21 @@ func buildWarnings(_ c: AppContext, _ s: TrafficStore) -> [AppWarning] {
     if dl > 1 { tomorrow = max(0, c.remaining) / Double(dl - 1) }
 
     if s.opening[c.startStr] == nil {
-        list.append(AppWarning(level: .orange, title: "尚未校正剩餘流量",
+        list.append(AppWarning(key: "calib", level: .orange, title: "尚未校正剩餘流量",
             detail: "目前的剩餘流量只是「每月流量 − App 開始統計後的用量」，請到設定頁對照電信業者校正一次。"))
     }
 
     if c.remaining <= 0 {
-        list.append(AppWarning(level: .red, title: "🚫 本期流量已用完",
+        list.append(AppWarning(key: "empty", level: .red, title: "🚫 本期流量已用完",
             detail: "請留意電信業者的降速或加購規則。"))
     }
 
     if todayRatio > 1 {
         var d = "已用 \(fmt(c.usedToday)) MB，今日額度 \(fmt(c.q.quota)) MB。"
         if let t = tomorrow { d += "明天額度會降到約 \(fmt(t)) MB。" }
-        list.append(AppWarning(level: .red, title: "⚠️ 今日超額 \(fmt(c.usedToday - c.q.quota)) MB", detail: d))
+        list.append(AppWarning(key: "over", level: .red, title: "⚠️ 今日超額 \(fmt(c.usedToday - c.q.quota)) MB", detail: d))
     } else if todayRatio >= warnRatio {
-        list.append(AppWarning(level: .orange,
+        list.append(AppWarning(key: "today80", level: .orange,
             title: "🟠 今日額度已用 \(Int((todayRatio * 100).rounded()))%",
             detail: "只剩 \(fmt(c.q.leftToday)) MB，請放慢使用速度。"))
     }
@@ -95,13 +97,13 @@ func buildWarnings(_ c: AppContext, _ s: TrafficStore) -> [AppWarning] {
         if daysToEmpty < dl {
             projected = true
             let emptyDay = Calc.fd(Calc.addDays(c.cyc.today, daysToEmpty))
-            list.append(AppWarning(level: .red, title: "📉 照目前速度，流量會提早用完",
+            list.append(AppWarning(key: "projected", level: .red, title: "📉 照目前速度，流量會提早用完",
                 detail: "平均每天 \(fmt(avg)) MB，預計約 \(emptyDay) 用完，距離重置日 \(Calc.fd(c.cyc.next)) 還差 \(dl - daysToEmpty) 天。" +
                         "建議每天控制在 \(fmt(max(0, c.remaining) / Double(dl))) MB 以內。"))
         }
     }
     if !projected && c.remaining > 0 && monthUsedRatio > planRatio {
-        list.append(AppWarning(level: .orange, title: "📈 整體用量進度超前",
+        list.append(AppWarning(key: "ahead", level: .orange, title: "📈 整體用量進度超前",
             detail: "已用 \(Int((monthUsedRatio * 100).rounded()))%，週期進度 \(Int((planRatio * 100).rounded()))%。目前還撐得到重置日，但餘裕在縮小。"))
     }
     return list
@@ -119,13 +121,12 @@ final class AppModel: ObservableObject {
     var ctx: AppContext { makeContext(store) }
 
     func refresh() {
-        var s = store
-        let r = syncUsage(&s, todayKey: Calc.iso(Calc.todayUTC()))
+        var s = Persist.load()          // 背景更新可能已經改過資料，所以每次都從儲存空間重讀
+        let r = performSync(&s)
         store = s
         lastDeltaMB = r.deltaMB
         note = r.note
-        snapshotQuota()
-        Persist.save(store)
+        Persist.save(s)
     }
 
     /// 今天已有紀錄時，更新當天額度快照（額度會隨校正而變動）
@@ -381,6 +382,8 @@ struct SettingsView: View {
                 Button("儲存") { save() }
                 if !msg.isEmpty { Text(msg).font(.footnote) }
             }
+            NotificationSection(model: model)
+            BackupSection(model: model, onRestored: { fill() })
         }
         .onAppear { fill() }
         .scrollDismissesKeyboard(.interactively)
@@ -408,9 +411,18 @@ struct ContentView: View {
             SettingsView(model: model)
                 .tabItem { Label("設定", systemImage: "gearshape.fill") }
         }
-        .onAppear { model.refresh() }
+        .onAppear {
+            let st = model.store.settings
+            if st.notifyAlerts || st.dailyReminder {
+                NotificationManager.shared.requestAuthorization { _ in }
+            }
+            NotificationManager.shared.scheduleDailyReminder(enabled: st.dailyReminder, hour: st.reminderHour)
+            model.refresh()
+            BackgroundRefresh.schedule()
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .active { model.refresh() }
+            if phase == .background { BackgroundRefresh.schedule() }
         }
     }
 }

@@ -8,11 +8,15 @@ targets:
     type: application
     platform: iOS
     sources: [FlowGuardian]
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: 流量管家
+        UILaunchScreen: {}
+        UIBackgroundModes: [fetch]
+        BGTaskSchedulerPermittedIdentifiers: [flowguardian.refresh]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.flowguardian
-        GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_CFBundleDisplayName: 流量管家
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
