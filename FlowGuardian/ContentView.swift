@@ -1,5 +1,11 @@
 import SwiftUI
 
+/// 收起鍵盤（同時會讓輸入框失去焦點，觸發儲存）
+func hideKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                    to: nil, from: nil, for: nil)
+}
+
 // MARK: - 計算結果打包（對應 app.js 的 getContext）
 
 struct AppContext {
@@ -299,6 +305,13 @@ struct HomeView: View {
             .padding()
         }
         .background(Color(.systemGroupedBackground))
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { hideKeyboard() }
+            }
+        }
     }
 }
 
@@ -370,6 +383,13 @@ struct SettingsView: View {
             }
         }
         .onAppear { fill() }
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { hideKeyboard() }
+            }
+        }
     }
 }
 
