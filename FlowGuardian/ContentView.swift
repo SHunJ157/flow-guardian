@@ -218,7 +218,6 @@ struct HomeView: View {
             tomorrowText = "若今天用到這裡為止，明天額度約 \(fmt(t)) MB（比今天\(diff >= 0 ? "多" : "少") \(fmt(abs(diff))) MB）"
         }
         let leftText = (c.q.leftToday < 0 ? "-" : "") + fmt(abs(c.q.leftToday))
-        let recent: [(String, Double)] = s.days.sorted { $0.key > $1.key }.prefix(7).map { ($0.key, $0.value) }
 
         return ScrollView {
             VStack(spacing: 14) {
@@ -294,22 +293,8 @@ struct HomeView: View {
                 }
                 .card()
 
-                // 最近 7 天
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("最近 7 天（自動統計）").font(.subheadline.bold()).foregroundColor(.secondary)
-                    if recent.isEmpty {
-                        Text("還沒有紀錄").foregroundColor(.secondary)
-                    }
-                    ForEach(recent, id: \.0) { item in
-                        HStack {
-                            Text(item.0)
-                            Spacer()
-                            Text("\(fmt(item.1)) MB").monospacedDigit()
-                        }
-                        Divider()
-                    }
-                }
-                .card()
+                // 各 App 今日明細
+                AppInputCard(model: model)
             }
             .padding()
         }
@@ -398,6 +383,8 @@ struct ContentView: View {
         TabView {
             HomeView(model: model)
                 .tabItem { Label("首頁", systemImage: "chart.bar.fill") }
+            HistoryView(model: model)
+                .tabItem { Label("紀錄", systemImage: "calendar") }
             SettingsView(model: model)
                 .tabItem { Label("設定", systemImage: "gearshape.fill") }
         }

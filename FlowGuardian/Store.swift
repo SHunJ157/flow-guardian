@@ -44,6 +44,7 @@ struct TrafficStore: Codable {
     var settings = PlanSettings()
     var opening: [String: Double] = [:]   // 週期起始日 -> 開始統計前已用／校正量
     var quotas: [String: Double] = [:]    // 日期 -> 當天額度快照
+    var appUsage: [String: [String: Double]] = [:]   // 日期 -> { App 名稱: 手動輸入的 MB }（明細）
 
     init() {}
 
@@ -56,6 +57,7 @@ struct TrafficStore: Codable {
         settings = try c.decodeIfPresent(PlanSettings.self, forKey: .settings) ?? PlanSettings()
         opening = try c.decodeIfPresent([String: Double].self, forKey: .opening) ?? [:]
         quotas = try c.decodeIfPresent([String: Double].self, forKey: .quotas) ?? [:]
+        appUsage = try c.decodeIfPresent([String: [String: Double]].self, forKey: .appUsage) ?? [:]
     }
 
     // 週期內已用 = 校正量 + 各日用量（日期字串可直接比大小）
