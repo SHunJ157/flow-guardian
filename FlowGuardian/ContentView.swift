@@ -1,179 +1,409 @@
 import SwiftUI
-import Darwin
 
-// MARK: - 讀取系統計數器
+// MARK: - 計算結果打包（對應 app.js 的 getContext）
 
-/// 行動網路累計位元組（自開機起；注意 ifi_ibytes / ifi_obytes 是 32 位元，約 4GB 會繞回 0）
-func cellularBytes() -> UInt64 {
-    var total: UInt64 = 0
-    var ifaddr: UnsafeMutablePointer<ifaddrs>?
-    guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return 0 }
-    defer { freeifaddrs(ifaddr) }
-    var ptr: UnsafeMutablePointer<ifaddrs>? = first
-    while let p = ptr {
-        let name = String(cString: p.pointee.ifa_name)
-        if name == "pdp_ip0", let data = p.pointee.ifa_data {
-            let d = data.assumingMemoryBound(to: if_data.self).pointee
-            total += UInt64(d.ifi_ibytes) + UInt64(d.ifi_obytes)
+struct AppContext {
+    let cyc: Cycle
+    let startStr: String
+    let nextStr: String
+    let todayStr: String
+    let usedToday: Double
+    let remaining: Double
+    let q: Quota
+}
+
+func makeContext(_ s: TrafficStore) -> AppContext {
+    let cyc = Calc.cycle(today: Calc.todayUTC(), resetDay: s.settings.resetDay)
+    let startStr = Calc.iso(cyc.start)
+    let nextStr = Calc.iso(cyc.next)
+    let todayStr = Calc.iso(cyc.today)
+    let used = s.days[todayStr] ?? 0
+    let remaining = s.remaining(start: startStr, next: nextStr)
+    let q = Calc.quota(remainingMB: remaining, usedToday: used, daysLeft: cyc.daysLeft)
+    return AppContext(cyc: cyc, startStr: startStr, nextStr: nextStr, todayStr: todayStr,
+                      usedToday: used, remaining: remaining, q: q)
+}
+
+// MARK: - 警告（對應 app.js renderHome 的警告段）
+
+enum WarnLevel { case red, orange }
+
+struct AppWarning: Identifiable {
+    let id = UUID()
+    let level: WarnLevel
+    let title: String
+    let detail: String
+}
+
+let warnRatio = 0.8
+
+private let numFmt: NumberFormatter = {
+    let f = NumberFormatter()
+    f.numberStyle = .decimal
+    f.maximumFractionDigits = 0
+    f.locale = Locale(identifier: "en_US")
+    return f
+}()
+
+func fmt(_ n: Double) -> String {
+    return numFmt.string(from: NSNumber(value: n.rounded())) ?? "0"
+}
+
+func buildWarnings(_ c: AppContext, _ s: TrafficStore) -> [AppWarning] {
+    var list: [AppWarning] = []
+    let monthly = s.settings.monthlyMB
+    let usedMonth = max(0, monthly - c.remaining)
+    let monthUsedRatio = usedMonth / monthly
+    let planRatio = Double(c.cyc.elapsedDays + 1) / Double(c.cyc.cycleDays)
+    let todayRatio: Double = c.q.quota > 0 ? c.usedToday / c.q.quota : (c.usedToday > 0 ? 2 : 0)
+    let dl = c.cyc.daysLeft
+
+    var tomorrow: Double? = nil
+    if dl > 1 { tomorrow = max(0, c.remaining) / Double(dl - 1) }
+
+    if s.opening[c.startStr] == nil {
+        list.append(AppWarning(level: .orange, title: "尚未校正剩餘流量",
+            detail: "目前的剩餘流量只是「每月流量 − App 開始統計後的用量」，請到設定頁對照電信業者校正一次。"))
+    }
+
+    if c.remaining <= 0 {
+        list.append(AppWarning(level: .red, title: "🚫 本期流量已用完",
+            detail: "請留意電信業者的降速或加購規則。"))
+    }
+
+    if todayRatio > 1 {
+        var d = "已用 \(fmt(c.usedToday)) MB，今日額度 \(fmt(c.q.quota)) MB。"
+        if let t = tomorrow { d += "明天額度會降到約 \(fmt(t)) MB。" }
+        list.append(AppWarning(level: .red, title: "⚠️ 今日超額 \(fmt(c.usedToday - c.q.quota)) MB", detail: d))
+    } else if todayRatio >= warnRatio {
+        list.append(AppWarning(level: .orange,
+            title: "🟠 今日額度已用 \(Int((todayRatio * 100).rounded()))%",
+            detail: "只剩 \(fmt(c.q.leftToday)) MB，請放慢使用速度。"))
+    }
+
+    // 用目前平均速度預測會不會提早用完
+    let avg = usedMonth / Double(c.cyc.elapsedDays + 1)
+    var projected = false
+    if c.remaining > 0 && avg > 0 && c.cyc.elapsedDays >= 2 {
+        let daysToEmpty = Int((c.remaining / avg).rounded(.down))
+        if daysToEmpty < dl {
+            projected = true
+            let emptyDay = Calc.fd(Calc.addDays(c.cyc.today, daysToEmpty))
+            list.append(AppWarning(level: .red, title: "📉 照目前速度，流量會提早用完",
+                detail: "平均每天 \(fmt(avg)) MB，預計約 \(emptyDay) 用完，距離重置日 \(Calc.fd(c.cyc.next)) 還差 \(dl - daysToEmpty) 天。" +
+                        "建議每天控制在 \(fmt(max(0, c.remaining) / Double(dl))) MB 以內。"))
         }
-        ptr = p.pointee.ifa_next
     }
-    return total
+    if !projected && c.remaining > 0 && monthUsedRatio > planRatio {
+        list.append(AppWarning(level: .orange, title: "📈 整體用量進度超前",
+            detail: "已用 \(Int((monthUsedRatio * 100).rounded()))%，週期進度 \(Int((planRatio * 100).rounded()))%。目前還撐得到重置日，但餘裕在縮小。"))
+    }
+    return list
 }
 
-/// 系統開機時間（秒）。用來分辨「重開機」與「計數器繞回」
-func bootTime() -> Double {
-    var mib: [Int32] = [CTL_KERN, KERN_BOOTTIME]
-    var tv = timeval()
-    var size = MemoryLayout<timeval>.stride
-    guard sysctl(&mib, 2, &tv, &size, nil, 0) == 0 else { return 0 }
-    return Double(tv.tv_sec)
-}
+// MARK: - Model
 
-// MARK: - 資料
+final class AppModel: ObservableObject {
+    @Published var store: TrafficStore
+    @Published var lastDeltaMB: Double = 0
+    @Published var note: String = ""
 
-struct TrafficStore: Codable {
-    var lastReading: UInt64? = nil     // 上次讀到的累計位元組
-    var lastBoot: Double? = nil        // 上次記錄時的開機時間
-    var days: [String: Double] = [:]   // "2026-11-29" -> 當天自動統計的 MB
-}
+    init() { store = Persist.load() }
 
-enum Persist {
-    static let key = "fg_native_store_v1"
-    static func load() -> TrafficStore {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let s = try? JSONDecoder().decode(TrafficStore.self, from: data) else {
-            return TrafficStore()
+    var ctx: AppContext { makeContext(store) }
+
+    func refresh() {
+        var s = store
+        let r = syncUsage(&s, todayKey: Calc.iso(Calc.todayUTC()))
+        store = s
+        lastDeltaMB = r.deltaMB
+        note = r.note
+        snapshotQuota()
+        Persist.save(store)
+    }
+
+    /// 今天已有紀錄時，更新當天額度快照（額度會隨校正而變動）
+    func snapshotQuota() {
+        let c = makeContext(store)
+        if store.days[c.todayStr] != nil {
+            store.quotas[c.todayStr] = (c.q.quota * 100).rounded() / 100
         }
-        return s
     }
-    static func save(_ s: TrafficStore) {
-        if let data = try? JSONEncoder().encode(s) {
-            UserDefaults.standard.set(data, forKey: key)
+
+    func apply(_ s: TrafficStore) {
+        store = s
+        snapshotQuota()
+        Persist.save(store)
+    }
+}
+
+// MARK: - 共用元件
+
+extension View {
+    func card() -> some View {
+        self.padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemGroupedBackground))
+            .cornerRadius(20)
+    }
+}
+
+struct BarView: View {
+    let ratio: Double
+    let color: Color
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color(.systemFill))
+                Capsule().fill(color)
+                    .frame(width: g.size.width * CGFloat(min(max(ratio, 0), 1)))
+            }
         }
+        .frame(height: 12)
     }
 }
 
-func dayKey(_ date: Date = Date()) -> String {
-    let f = DateFormatter()
-    f.locale = Locale(identifier: "en_US_POSIX")
-    f.calendar = Calendar(identifier: .gregorian)
-    f.dateFormat = "yyyy-MM-dd"
-    return f.string(from: date)
-}
-
-// MARK: - 增量計算
-
-struct SyncResult {
-    var deltaMB: Double
-    var note: String
-}
-
-/// 讀取目前計數器，與上次比較，把新增流量記到今天
-func syncUsage(_ store: inout TrafficStore) -> SyncResult {
-    let now = cellularBytes()
-    let boot = bootTime()
-    var delta: UInt64 = 0
-    var note = ""
-
-    if let last = store.lastReading, let lastBoot = store.lastBoot {
-        if abs(boot - lastBoot) > 120 {
-            // 開機時間變了 → 重開機過，計數器從 0 重新開始
-            delta = now
-            note = "偵測到重開機：重開機前、上次打開 App 之後的流量無法統計，必要時請用設定頁校正。"
-        } else if now >= last {
-            delta = now - last
-        } else {
-            // 沒重開機但數字變小 → 32 位元計數器繞回
-            delta = now + (UInt64(UInt32.max) + 1 - last)
-            note = "計數器繞回，已自動補算。"
+struct BannerView: View {
+    let w: AppWarning
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(w.title).font(.subheadline.bold())
+            Text(w.detail).font(.footnote)
         }
-    } else {
-        note = "首次執行：以目前讀數為起點，從現在開始統計。"
+        .foregroundColor(.white)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(w.level == .red ? Color.red : Color.orange)
+        .cornerRadius(16)
     }
-
-    store.lastReading = now
-    store.lastBoot = boot
-    let mb = Double(delta) / 1_000_000
-    if mb > 0 {
-        store.days[dayKey(), default: 0] += mb
-    }
-    return SyncResult(deltaMB: mb, note: note)
 }
 
-// MARK: - 畫面
+// MARK: - 首頁
 
-struct ContentView: View {
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var store = Persist.load()
-    @State private var rawMB: Double = 0
-    @State private var lastDeltaMB: Double = 0
-    @State private var note: String = ""
+struct HomeView: View {
+    @ObservedObject var model: AppModel
 
-    private var todayMB: Double { store.days[dayKey()] ?? 0 }
+    private let wk = ["日", "一", "二", "三", "四", "五", "六"]
 
-    private var recentDays: [(String, Double)] {
-        store.days.sorted { $0.key > $1.key }.prefix(7).map { ($0.key, $0.value) }
+    private var dateText: String {
+        let c = Calendar.current.dateComponents([.month, .day, .weekday], from: Date())
+        return "\(c.month!) 月 \(c.day!) 日 星期\(wk[c.weekday! - 1])"
+    }
+
+    private func barColor(_ ratio: Double) -> Color {
+        if ratio > 1 { return .red }
+        if ratio >= warnRatio { return .orange }
+        return .blue
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                VStack(spacing: 6) {
-                    Text("今日已用（行動數據）").font(.headline).foregroundColor(.secondary)
-                    Text(String(format: "%.1f MB", todayMB))
-                        .font(.system(size: 48, weight: .bold))
-                    Text(String(format: "這次更新新增 %.1f MB", lastDeltaMB))
-                        .font(.footnote).foregroundColor(.secondary)
-                }
-                .padding(.top, 24)
+        content(model.ctx)
+    }
 
-                if !note.isEmpty {
-                    Text(note)
-                        .font(.footnote)
+    private func content(_ c: AppContext) -> some View {
+        let s = model.store
+        let monthly = s.settings.monthlyMB
+        let usedMonth = max(0, monthly - c.remaining)
+        let monthUsedRatio = usedMonth / monthly
+        let planRatio = Double(c.cyc.elapsedDays + 1) / Double(c.cyc.cycleDays)
+        let todayRatio: Double = c.q.quota > 0 ? c.usedToday / c.q.quota : (c.usedToday > 0 ? 2 : 0)
+        let monthColor: Color = monthUsedRatio > planRatio ? .red : (monthUsedRatio > planRatio - 0.05 ? .orange : .blue)
+        let dl = c.cyc.daysLeft
+        let warnings = buildWarnings(c, s)
+
+        var tomorrowText = "今天是本期最後一天，明天流量重置。"
+        if dl > 1 {
+            let t = max(0, c.remaining) / Double(dl - 1)
+            let diff = t - c.q.quota
+            tomorrowText = "若今天用到這裡為止，明天額度約 \(fmt(t)) MB（比今天\(diff >= 0 ? "多" : "少") \(fmt(abs(diff))) MB）"
+        }
+        let leftText = (c.q.leftToday < 0 ? "-" : "") + fmt(abs(c.q.leftToday))
+        let recent: [(String, Double)] = s.days.sorted { $0.key > $1.key }.prefix(7).map { ($0.key, $0.value) }
+
+        return ScrollView {
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(dateText).font(.subheadline).foregroundColor(.secondary)
+                    Text("流量管家").font(.system(size: 34, weight: .bold))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
+
+                if !model.note.isEmpty {
+                    Text(model.note).font(.footnote)
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.orange.opacity(0.2))
                         .cornerRadius(12)
                 }
 
-                Button("重新讀取") { refresh() }
-                    .buttonStyle(.borderedProminent)
+                ForEach(warnings) { BannerView(w: $0) }
 
+                // 本月剩餘
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("最近 7 天").font(.headline)
-                    if recentDays.isEmpty {
+                    Text("本月剩餘流量").font(.subheadline.bold()).foregroundColor(.secondary)
+                    Text("\(fmt(max(0, c.remaining))) MB")
+                        .font(.system(size: 44, weight: .bold))
+                        .foregroundColor(c.remaining <= 0 ? .red : .blue)
+                    BarView(ratio: monthUsedRatio, color: monthColor)
+                    HStack {
+                        Text("已用 \(fmt(usedMonth)) MB")
+                        Spacer()
+                        Text("共 \(fmt(monthly)) MB")
+                    }
+                    .font(.footnote).foregroundColor(.secondary)
+                    Text("本期：\(Calc.fd(c.cyc.start)) – \(Calc.fd(Calc.addDays(c.cyc.next, -1)))")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+                .card()
+
+                // 今日額度
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("今日動態額度").font(.subheadline.bold()).foregroundColor(.secondary)
+                    Text("\(fmt(c.q.quota)) MB")
+                        .font(.system(size: 44, weight: .bold))
+                        .foregroundColor(.blue)
+                    BarView(ratio: todayRatio, color: barColor(todayRatio))
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(fmt(c.usedToday)).font(.title2.bold())
+                                .foregroundColor(todayRatio > 1 ? .red : .primary)
+                            Text("今日已用 MB").font(.footnote).foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        VStack(alignment: .leading) {
+                            Text(leftText).font(.title2.bold())
+                                .foregroundColor(c.q.leftToday < 0 ? .red : .primary)
+                            Text("今日剩餘 MB").font(.footnote).foregroundColor(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(.top, 6)
+                    Text(tomorrowText).font(.caption).foregroundColor(.secondary)
+                }
+                .card()
+
+                // 重置倒數
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("距離下次重置").font(.subheadline.bold()).foregroundColor(.secondary)
+                        Text("\(Calc.fd(c.cyc.next)) 重置").font(.footnote).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Text("\(dl) 天").font(.system(size: 36, weight: .bold)).foregroundColor(.blue)
+                }
+                .card()
+
+                // 最近 7 天
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("最近 7 天（自動統計）").font(.subheadline.bold()).foregroundColor(.secondary)
+                    if recent.isEmpty {
                         Text("還沒有紀錄").foregroundColor(.secondary)
                     }
-                    ForEach(recentDays, id: \.0) { item in
+                    ForEach(recent, id: \.0) { item in
                         HStack {
                             Text(item.0)
                             Spacer()
-                            Text(String(format: "%.1f MB", item.1)).monospacedDigit()
+                            Text("\(fmt(item.1)) MB").monospacedDigit()
                         }
                         Divider()
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Text(String(format: "系統累計讀數（自開機）：%.1f MB", rawMB))
-                    .font(.footnote).foregroundColor(.secondary)
+                .card()
             }
             .padding()
         }
-        .onAppear { refresh() }
-        .onChange(of: scenePhase) { phase in
-            if phase == .active { refresh() }
-        }
+        .background(Color(.systemGroupedBackground))
+    }
+}
+
+// MARK: - 設定頁
+
+struct SettingsView: View {
+    @ObservedObject var model: AppModel
+    @State private var monthlyText = ""
+    @State private var resetText = ""
+    @State private var remainingText = ""
+    @State private var msg = ""
+
+    private func fill() {
+        let c = model.ctx
+        monthlyText = String(model.store.settings.monthlyMB)
+        resetText = String(model.store.settings.resetDay)
+        remainingText = String((c.remaining * 100).rounded() / 100)
     }
 
-    private func refresh() {
-        var s = store
-        let r = syncUsage(&s)
-        store = s
-        Persist.save(s)
-        rawMB = Double(cellularBytes()) / 1_000_000
-        lastDeltaMB = r.deltaMB
-        note = r.note
+    private func save() {
+        guard let monthly = Double(monthlyText), monthly > 0 else { msg = "❌ 每月流量必須大於 0"; return }
+        guard let reset = Int(resetText), (1...31).contains(reset) else { msg = "❌ 重置日必須是 1～31"; return }
+        let remT = remainingText.trimmingCharacters(in: .whitespaces)
+        var remaining: Double? = nil
+        if !remT.isEmpty {
+            guard let r = Double(remT), r >= 0 else { msg = "❌ 剩餘流量不可為負數"; return }
+            if r > monthly { msg = "❌ 剩餘流量不可超過每月流量"; return }
+            remaining = r
+        }
+        var s = model.store
+        s.settings.monthlyMB = monthly
+        s.settings.resetDay = reset
+        if let r = remaining {
+            let c = makeContext(s)          // 用新的重置日重新計算週期
+            s.calibrate(start: c.startStr, next: c.nextStr, real: r)
+        }
+        model.apply(s)
+        fill()
+        msg = "✅ 已儲存"
+    }
+
+    var body: some View {
+        let c = model.ctx
+        return Form {
+            Section(header: Text("流量方案")) {
+                VStack(alignment: .leading) {
+                    Text("每月流量（MB，1 GB = 1000 MB）").font(.footnote).foregroundColor(.secondary)
+                    TextField("12000", text: $monthlyText).keyboardType(.decimalPad)
+                }
+                VStack(alignment: .leading) {
+                    Text("每月重置日（1～31）").font(.footnote).foregroundColor(.secondary)
+                    TextField("25", text: $resetText).keyboardType(.numberPad)
+                }
+            }
+            Section(header: Text("校正剩餘流量"),
+                    footer: Text("App 只能統計它看得到的流量。建議每隔幾天對照電信 App 校正一次；校正不會更動每日紀錄。留空代表不校正。")) {
+                VStack(alignment: .leading) {
+                    Text("目前剩餘流量（MB，以電信業者顯示為準）").font(.footnote).foregroundColor(.secondary)
+                    TextField("", text: $remainingText).keyboardType(.decimalPad)
+                }
+            }
+            Section(header: Text("計算預覽")) {
+                Text("以今天為準：剩餘 \(c.cyc.daysLeft) 天，今日額度約 \(fmt(c.q.quota)) MB（\(fmt(c.q.startOfDay)) ÷ \(c.cyc.daysLeft)）")
+                    .font(.footnote)
+            }
+            Section {
+                Button("儲存") { save() }
+                if !msg.isEmpty { Text(msg).font(.footnote) }
+            }
+        }
+        .onAppear { fill() }
+    }
+}
+
+// MARK: - 入口
+
+struct ContentView: View {
+    @StateObject private var model = AppModel()
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        TabView {
+            HomeView(model: model)
+                .tabItem { Label("首頁", systemImage: "chart.bar.fill") }
+            SettingsView(model: model)
+                .tabItem { Label("設定", systemImage: "gearshape.fill") }
+        }
+        .onAppear { model.refresh() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { model.refresh() }
+        }
     }
 }

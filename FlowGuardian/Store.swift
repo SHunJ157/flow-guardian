@@ -1,0 +1,127 @@
+import Foundation
+import Darwin
+
+// MARK: - 讀取系統計數器
+
+/// 行動網路累計位元組（自開機起；ifi_ibytes / ifi_obytes 是 32 位元，約 4GB 會繞回 0）
+func cellularBytes() -> UInt64 {
+    var total: UInt64 = 0
+    var ifaddr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return 0 }
+    defer { freeifaddrs(ifaddr) }
+    var ptr: UnsafeMutablePointer<ifaddrs>? = first
+    while let p = ptr {
+        let name = String(cString: p.pointee.ifa_name)
+        if name == "pdp_ip0", let data = p.pointee.ifa_data {
+            let d = data.assumingMemoryBound(to: if_data.self).pointee
+            total += UInt64(d.ifi_ibytes) + UInt64(d.ifi_obytes)
+        }
+        ptr = p.pointee.ifa_next
+    }
+    return total
+}
+
+/// 系統開機時間（秒），用來分辨「重開機」與「計數器繞回」
+func bootTime() -> Double {
+    var mib: [Int32] = [CTL_KERN, KERN_BOOTTIME]
+    var tv = timeval()
+    var size = MemoryLayout<timeval>.stride
+    guard sysctl(&mib, 2, &tv, &size, nil, 0) == 0 else { return 0 }
+    return Double(tv.tv_sec)
+}
+
+// MARK: - 資料結構
+
+struct PlanSettings: Codable {
+    var monthlyMB: Double = 12000
+    var resetDay: Int = 25
+}
+
+struct TrafficStore: Codable {
+    var lastReading: UInt64? = nil
+    var lastBoot: Double? = nil
+    var days: [String: Double] = [:]      // "2026-11-29" -> 當天自動統計的 MB
+    var settings = PlanSettings()
+    var opening: [String: Double] = [:]   // 週期起始日 -> 開始統計前已用／校正量
+    var quotas: [String: Double] = [:]    // 日期 -> 當天額度快照
+
+    init() {}
+
+    // 舊版（階段 1）資料沒有新欄位，用 decodeIfPresent 讓它仍能讀進來
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lastReading = try c.decodeIfPresent(UInt64.self, forKey: .lastReading)
+        lastBoot = try c.decodeIfPresent(Double.self, forKey: .lastBoot)
+        days = try c.decodeIfPresent([String: Double].self, forKey: .days) ?? [:]
+        settings = try c.decodeIfPresent(PlanSettings.self, forKey: .settings) ?? PlanSettings()
+        opening = try c.decodeIfPresent([String: Double].self, forKey: .opening) ?? [:]
+        quotas = try c.decodeIfPresent([String: Double].self, forKey: .quotas) ?? [:]
+    }
+
+    // 週期內已用 = 校正量 + 各日用量（日期字串可直接比大小）
+    func cycleUsed(start: String, next: String) -> Double {
+        var sum = opening[start] ?? 0
+        for (k, v) in days where k >= start && k < next { sum += v }
+        return sum
+    }
+
+    func remaining(start: String, next: String) -> Double {
+        return settings.monthlyMB - cycleUsed(start: start, next: next)
+    }
+
+    /// 把目前剩餘流量對齊成電信顯示的數字
+    mutating func calibrate(start: String, next: String, real: Double) {
+        let diff = remaining(start: start, next: next) - real
+        opening[start] = (opening[start] ?? 0) + diff
+    }
+}
+
+enum Persist {
+    static let key = "fg_native_store_v1"
+    static func load() -> TrafficStore {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let s = try? JSONDecoder().decode(TrafficStore.self, from: data) else {
+            return TrafficStore()
+        }
+        return s
+    }
+    static func save(_ s: TrafficStore) {
+        if let data = try? JSONEncoder().encode(s) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+}
+
+// MARK: - 增量統計
+
+struct SyncResult {
+    var deltaMB: Double
+    var note: String
+}
+
+func syncUsage(_ store: inout TrafficStore, todayKey: String) -> SyncResult {
+    let now = cellularBytes()
+    let boot = bootTime()
+    var delta: UInt64 = 0
+    var note = ""
+
+    if let last = store.lastReading, let lastBoot = store.lastBoot {
+        if abs(boot - lastBoot) > 120 {
+            delta = now
+            note = "偵測到重開機：重開機前、上次打開 App 之後的流量無法統計，必要時請用設定頁校正。"
+        } else if now >= last {
+            delta = now - last
+        } else {
+            delta = now + (UInt64(UInt32.max) + 1 - last)
+            note = "計數器繞回，已自動補算。"
+        }
+    } else {
+        note = "首次執行：以目前讀數為起點，從現在開始統計。"
+    }
+
+    store.lastReading = now
+    store.lastBoot = boot
+    let mb = Double(delta) / 1_000_000
+    if mb > 0 { store.days[todayKey, default: 0] += mb }
+    return SyncResult(deltaMB: mb, note: note)
+}
