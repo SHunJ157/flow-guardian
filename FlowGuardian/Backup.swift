@@ -17,6 +17,7 @@ extension TrafficStore {
         d.settings.notifyAlerts = settings.notifyAlerts
         d.settings.dailyReminder = settings.dailyReminder
         d.settings.reminderHour = min(max(settings.reminderHour, 0), 23)
+        if settings.dailyLimitMB.isFinite && settings.dailyLimitMB >= 0 { d.settings.dailyLimitMB = settings.dailyLimitMB }
         for (k, v) in opening where TrafficStore.isDate(k) && v.isFinite { d.opening[k] = v }
         for (k, v) in days where TrafficStore.isDate(k) && v.isFinite && v > 0 { d.days[k] = v }
         for (k, v) in quotas where TrafficStore.isDate(k) && v.isFinite && v > 0 { d.quotas[k] = v }
@@ -89,6 +90,7 @@ enum Backup {
         s.settings.notifyAlerts = current.settings.notifyAlerts
         s.settings.dailyReminder = current.settings.dailyReminder
         s.settings.reminderHour = current.settings.reminderHour
+        s.settings.dailyLimitMB = current.settings.dailyLimitMB
         s.sentAlerts = current.sentAlerts
         return (s.sanitized(), .pwa)
     }

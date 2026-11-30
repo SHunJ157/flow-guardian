@@ -26,7 +26,11 @@ func makeContext(_ s: TrafficStore) -> AppContext {
     let todayStr = Calc.iso(cyc.today)
     let used = s.days[todayStr] ?? 0
     let remaining = s.remaining(start: startStr, next: nextStr)
-    let q = Calc.quota(remainingMB: remaining, usedToday: used, daysLeft: cyc.daysLeft)
+    var q = Calc.quota(remainingMB: remaining, usedToday: used, daysLeft: cyc.daysLeft)
+    let limit = s.settings.dailyLimitMB
+    if limit > 0 {   // 設定了每日固定上限：額度固定，不再隨每天用量浮動
+        q = Quota(quota: limit, leftToday: limit - used, startOfDay: q.startOfDay)
+    }
     return AppContext(cyc: cyc, startStr: startStr, nextStr: nextStr, todayStr: todayStr,
                       usedToday: used, remaining: remaining, q: q)
 }
@@ -66,12 +70,20 @@ func buildWarnings(_ c: AppContext, _ s: TrafficStore) -> [AppWarning] {
     let todayRatio: Double = c.q.quota > 0 ? c.usedToday / c.q.quota : (c.usedToday > 0 ? 2 : 0)
     let dl = c.cyc.daysLeft
 
+    let fixedLimit = s.settings.dailyLimitMB
     var tomorrow: Double? = nil
-    if dl > 1 { tomorrow = max(0, c.remaining) / Double(dl - 1) }
+    if dl > 1 && fixedLimit <= 0 { tomorrow = max(0, c.remaining) / Double(dl - 1) }
 
     if s.opening[c.startStr] == nil {
         list.append(AppWarning(key: "calib", level: .orange, title: "尚未校正剩餘流量",
             detail: "目前的剩餘流量只是「每月流量 − App 開始統計後的用量」，請到設定頁對照電信業者校正一次。"))
+    }
+
+    if fixedLimit > 0 && c.remaining > 0 && fixedLimit * Double(dl) > c.remaining {
+        let canDays = Int((c.remaining / fixedLimit).rounded(.down))
+        list.append(AppWarning(key: "limitHigh", level: .orange, title: "📐 每日上限設得比剩餘流量高",
+            detail: "每天都用滿 \(fmt(fixedLimit)) MB，約 \(canDays) 天後就用完，距離重置還有 \(dl) 天。" +
+                    "建議上限不要超過 \(fmt(c.remaining / Double(dl))) MB。"))
     }
 
     if c.remaining <= 0 {
@@ -219,7 +231,9 @@ struct HomeView: View {
         let warnings = buildWarnings(c, s)
 
         var tomorrowText = "今天是本期最後一天，明天流量重置。"
-        if dl > 1 {
+        if dl > 1 && s.settings.dailyLimitMB > 0 {
+            tomorrowText = "每日上限固定為 \(fmt(s.settings.dailyLimitMB)) MB，不會隨每天用量變動。"
+        } else if dl > 1 {
             let t = max(0, c.remaining) / Double(dl - 1)
             let diff = t - c.q.quota
             tomorrowText = "若今天用到這裡為止，明天額度約 \(fmt(t)) MB（比今天\(diff >= 0 ? "多" : "少") \(fmt(abs(diff))) MB）"
@@ -265,7 +279,7 @@ struct HomeView: View {
 
                 // 今日額度
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("今日動態額度").font(.subheadline.bold()).foregroundColor(.secondary)
+                    Text(s.settings.dailyLimitMB > 0 ? "今日固定上限" : "今日動態額度").font(.subheadline.bold()).foregroundColor(.secondary)
                     Text("\(fmt(c.q.quota)) MB")
                         .font(.system(size: 44, weight: .bold))
                         .foregroundColor(.blue)
@@ -323,18 +337,28 @@ struct SettingsView: View {
     @State private var monthlyText = ""
     @State private var resetText = ""
     @State private var remainingText = ""
+    @State private var limitText = ""
     @State private var msg = ""
 
     private func fill() {
         let c = model.ctx
         monthlyText = String(model.store.settings.monthlyMB)
         resetText = String(model.store.settings.resetDay)
+        let lim = model.store.settings.dailyLimitMB
+        limitText = lim > 0 ? plainNum(lim) : ""
         remainingText = String((c.remaining * 100).rounded() / 100)
     }
 
     private func save() {
         guard let monthly = Double(monthlyText), monthly > 0 else { msg = "❌ 每月流量必須大於 0"; return }
         guard let reset = Int(resetText), (1...31).contains(reset) else { msg = "❌ 重置日必須是 1～31"; return }
+        let limT = limitText.trimmingCharacters(in: .whitespaces)
+        var limit = 0.0
+        if !limT.isEmpty {
+            guard let l = Double(limT), l >= 0 else { msg = "❌ 每日上限必須是 0 或正數"; return }
+            if l > monthly { msg = "❌ 每日上限不可超過每月流量"; return }
+            limit = l
+        }
         let remT = remainingText.trimmingCharacters(in: .whitespaces)
         var remaining: Double? = nil
         if !remT.isEmpty {
@@ -345,6 +369,7 @@ struct SettingsView: View {
         var s = model.store
         s.settings.monthlyMB = monthly
         s.settings.resetDay = reset
+        s.settings.dailyLimitMB = limit
         if let r = remaining {
             let c = makeContext(s)          // 用新的重置日重新計算週期
             s.calibrate(start: c.startStr, next: c.nextStr, real: r)
@@ -367,6 +392,13 @@ struct SettingsView: View {
                     TextField("25", text: $resetText).keyboardType(.numberPad)
                 }
             }
+            Section(header: Text("每日流量上限"),
+                    footer: Text("留空或填 0：使用動態額度（剩餘流量 ÷ 剩餘天數，每天自動調整）。填入數字：每天上限固定，首頁、警告和通知都改以這個數字為準。")) {
+                VStack(alignment: .leading) {
+                    Text("每日固定上限（MB）").font(.footnote).foregroundColor(.secondary)
+                    TextField("留空 = 動態額度", text: $limitText).keyboardType(.decimalPad)
+                }
+            }
             Section(header: Text("校正剩餘流量"),
                     footer: Text("App 只能統計它看得到的流量。建議每隔幾天對照電信 App 校正一次；校正不會更動每日紀錄。留空代表不校正。")) {
                 VStack(alignment: .leading) {
@@ -375,8 +407,13 @@ struct SettingsView: View {
                 }
             }
             Section(header: Text("計算預覽")) {
-                Text("以今天為準：剩餘 \(c.cyc.daysLeft) 天，今日額度約 \(fmt(c.q.quota)) MB（\(fmt(c.q.startOfDay)) ÷ \(c.cyc.daysLeft)）")
-                    .font(.footnote)
+                if model.store.settings.dailyLimitMB > 0 {
+                    Text("目前使用固定上限：每天 \(fmt(c.q.quota)) MB。照這個速度，剩餘流量可撐約 \(fmt(max(0, c.remaining) / c.q.quota)) 天（距離重置還有 \(c.cyc.daysLeft) 天）。")
+                        .font(.footnote)
+                } else {
+                    Text("以今天為準：剩餘 \(c.cyc.daysLeft) 天，今日額度約 \(fmt(c.q.quota)) MB（\(fmt(c.q.startOfDay)) ÷ \(c.cyc.daysLeft)）")
+                        .font(.footnote)
+                }
             }
             Section {
                 Button("儲存") { save() }

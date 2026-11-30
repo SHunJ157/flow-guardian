@@ -38,6 +38,7 @@ struct PlanSettings: Codable {
     var notifyAlerts: Bool = true      // 用量警告通知
     var dailyReminder: Bool = false    // 每日提醒
     var reminderHour: Int = 21         // 每日提醒時間（小時）
+    var dailyLimitMB: Double = 0       // 每日固定上限（MB）；0 代表使用動態額度
 
     init() {}
 
@@ -48,6 +49,7 @@ struct PlanSettings: Codable {
         notifyAlerts = try c.decodeIfPresent(Bool.self, forKey: .notifyAlerts) ?? true
         dailyReminder = try c.decodeIfPresent(Bool.self, forKey: .dailyReminder) ?? false
         reminderHour = try c.decodeIfPresent(Int.self, forKey: .reminderHour) ?? 21
+        dailyLimitMB = try c.decodeIfPresent(Double.self, forKey: .dailyLimitMB) ?? 0
     }
 }
 
