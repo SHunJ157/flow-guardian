@@ -30,6 +30,47 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().add(req)
     }
 
+    /// 排下一個週日 21:00 的週總結（內容以排程當下的資料計算；每次更新用量都會重排）
+    func scheduleWeeklySummary(_ s: TrafficStore) {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: ["weekly-summary"])
+        guard s.settings.weeklySummary else { return }
+
+        let today = Calc.todayUTC()
+        func dayMB(_ back: Int) -> Double { s.days[Calc.iso(Calc.addDays(today, -back))] ?? 0 }
+        var this = 0.0
+        var prev = 0.0
+        var peak = 0.0
+        var peakDay = ""
+        for i in 0...6 {
+            let v = dayMB(i)
+            this += v
+            if v > peak { peak = v; peakDay = Calc.fd(Calc.addDays(today, -i)) }
+        }
+        for i in 7...13 { prev += dayMB(i) }
+
+        var body = "近 7 天共用 \(fmt(this)) MB，平均每天 \(fmt(this / 7)) MB。"
+        if prev > 0 {
+            let pct = Int(((this - prev) / prev * 100).rounded())
+            body += "比前 7 天\(pct >= 0 ? "多" : "少") \(abs(pct))%。"
+        }
+        if peak > 0 { body += "用量最高的是 \(peakDay)（\(fmt(peak)) MB）。" }
+        body += "打開 App 可看最新數字。"
+
+        let content = UNMutableNotificationContent()
+        content.title = "📈 流量週總結"
+        content.body = body
+        content.sound = .default
+
+        let cal = Calendar.current
+        guard let next = cal.nextDate(after: Date(),
+                                      matching: DateComponents(hour: 21, minute: 0, weekday: 1),
+                                      matchingPolicy: .nextTime) else { return }
+        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: next)
+        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+        center.add(UNNotificationRequest(identifier: "weekly-summary", content: content, trigger: trigger))
+    }
+
     /// 每天固定時間提醒打開 App（補算流量）；關閉時移除排程
     func scheduleDailyReminder(enabled: Bool, hour: Int) {
         let center = UNUserNotificationCenter.current()
@@ -75,6 +116,7 @@ func performSync(_ s: inout TrafficStore) -> SyncResult {
         s.quotas[c.todayStr] = (c.q.quota * 100).rounded() / 100
     }
     Notifier.evaluate(&s)
+    NotificationManager.shared.scheduleWeeklySummary(s)
     return r
 }
 

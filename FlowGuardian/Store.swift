@@ -39,6 +39,7 @@ struct PlanSettings: Codable {
     var dailyReminder: Bool = false    // 每日提醒
     var reminderHour: Int = 21         // 每日提醒時間（小時）
     var dailyLimitMB: Double = 0       // 每日固定上限（MB）；0 代表使用動態額度
+    var weeklySummary: Bool = true     // 每週日 21:00 的週總結通知
 
     init() {}
 
@@ -50,7 +51,15 @@ struct PlanSettings: Codable {
         dailyReminder = try c.decodeIfPresent(Bool.self, forKey: .dailyReminder) ?? false
         reminderHour = try c.decodeIfPresent(Int.self, forKey: .reminderHour) ?? 21
         dailyLimitMB = try c.decodeIfPresent(Double.self, forKey: .dailyLimitMB) ?? 0
+        weeklySummary = try c.decodeIfPresent(Bool.self, forKey: .weeklySummary) ?? true
     }
+}
+
+/// 「打開 App 時」記下的流量讀數，關閉時相減得到這次使用量（捷徑自動記錄用）
+struct SessionMark: Codable {
+    var reading: UInt64
+    var boot: Double
+    var at: Double      // 開始時間（Unix 秒）
 }
 
 struct TrafficStore: Codable {
@@ -61,6 +70,8 @@ struct TrafficStore: Codable {
     var opening: [String: Double] = [:]   // 週期起始日 -> 開始統計前已用／校正量
     var quotas: [String: Double] = [:]    // 日期 -> 當天額度快照
     var appUsage: [String: [String: Double]] = [:]   // 日期 -> { App 名稱: 手動輸入的 MB }（明細）
+    var sessions: [String: SessionMark] = [:]   // App 名稱 -> 進行中的記錄
+    var lastCum: [String: Double] = [:]    // App 名稱 -> 上次輸入的「設定頁累計」MB
     var sentAlerts: [String] = []          // 已發過的警告通知（"日期#種類"），避免重複通知
 
     init() {}
@@ -75,6 +86,8 @@ struct TrafficStore: Codable {
         opening = try c.decodeIfPresent([String: Double].self, forKey: .opening) ?? [:]
         quotas = try c.decodeIfPresent([String: Double].self, forKey: .quotas) ?? [:]
         appUsage = try c.decodeIfPresent([String: [String: Double]].self, forKey: .appUsage) ?? [:]
+        sessions = try c.decodeIfPresent([String: SessionMark].self, forKey: .sessions) ?? [:]
+        lastCum = try c.decodeIfPresent([String: Double].self, forKey: .lastCum) ?? [:]
         sentAlerts = try c.decodeIfPresent([String].self, forKey: .sentAlerts) ?? []
     }
 

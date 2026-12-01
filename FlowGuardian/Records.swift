@@ -55,7 +55,32 @@ extension TrafficStore {
     }
 }
 
+extension TrafficStore {
+    /// 輸入「設定 → 行動服務」裡看到的累計值：與上次相減，差額加進今天。
+    /// 第一次只記下起點；新值比舊值小代表使用者重置過統計，從 0 重算。
+    mutating func applyCumulative(date: String, name: String, cum: Double) {
+        guard name != "__proto__" else { return }
+        var delta = 0.0
+        if let last = lastCum[name] {
+            delta = cum >= last ? cum - last : cum
+        }
+        lastCum[name] = cum
+        if delta > 0 {
+            var apps = appUsage[date] ?? [:]
+            apps[name, default: 0] += delta
+            appUsage[date] = apps
+        }
+    }
+}
+
 extension AppModel {
+    func applyCumulative(date: String, name: String, cum: Double) {
+        var s = store
+        s.applyCumulative(date: date, name: name, cum: cum)
+        store = s
+        Persist.save(store)
+    }
+
     func setAppUsage(date: String, name: String, mb: Double) {
         var s = store
         s.setAppUsage(date: date, name: name, mb: mb)
@@ -70,6 +95,7 @@ struct AppRow: View {
     let icon: String
     let name: String
     let value: Double
+    var subtitle: String? = nil
     let onCommit: (Double) -> Void
 
     @State private var text = ""
@@ -95,7 +121,12 @@ struct AppRow: View {
                 .frame(width: 34, height: 34)
                 .background(Color(.systemFill))
                 .cornerRadius(9)
-            Text(name)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name)
+                if let sub = subtitle {
+                    Text(sub).font(.caption2).foregroundColor(.secondary)
+                }
+            }
             Spacer()
             TextField("0", text: $text)
                 .keyboardType(.numbersAndPunctuation)   // 有數字、+、-，也有 Return 鍵
@@ -121,6 +152,7 @@ struct AppRow: View {
 
 struct AppInputCard: View {
     @ObservedObject var model: AppModel
+    @AppStorage("fg_input_mode") private var cumulative = true
 
     var body: some View {
         let c = model.ctx
@@ -128,12 +160,27 @@ struct AppInputCard: View {
         let sum = apps.values.reduce(0, +)
         let other = max(0, c.usedToday - sum)
         let today = c.todayStr
+        let lastCum = model.store.lastCum
 
         return VStack(alignment: .leading, spacing: 6) {
-            Text("記錄今日各 App 流量（MB）").font(.subheadline.bold()).foregroundColor(.secondary)
+            Text("記錄各 App 流量（MB）").font(.subheadline.bold()).foregroundColor(.secondary)
+            Picker("輸入方式", selection: $cumulative) {
+                Text("設定頁累計").tag(true)
+                Text("直接輸入今日").tag(false)
+            }
+            .pickerStyle(.segmented)
+            .padding(.bottom, 4)
+
             ForEach(APPS, id: \.name) { a in
-                AppRow(icon: a.icon, name: a.name, value: apps[a.name] ?? 0) { v in
-                    model.setAppUsage(date: today, name: a.name, mb: v)
+                if cumulative {
+                    AppRow(icon: a.icon, name: a.name, value: lastCum[a.name] ?? 0,
+                           subtitle: "今日 \(fmt(apps[a.name] ?? 0)) MB") { v in
+                        model.applyCumulative(date: today, name: a.name, cum: v)
+                    }
+                } else {
+                    AppRow(icon: a.icon, name: a.name, value: apps[a.name] ?? 0) { v in
+                        model.setAppUsage(date: today, name: a.name, mb: v)
+                    }
                 }
                 Divider()
             }
@@ -151,7 +198,9 @@ struct AppInputCard: View {
                 Text("⚠️ 明細合計（\(fmt(sum)) MB）超過自動統計的今日總量（\(fmt(c.usedToday)) MB）。請確認是否輸入了 Wi-Fi 流量，或到設定頁校正。")
                     .font(.caption).foregroundColor(.orange)
             }
-            Text("今日總量由 App 自動統計，這裡的各 App 數字是明細，請到 iPhone「設定 → 行動服務」對照後填入。欄位可輸入算式，例如「今天累計 1250 − 昨天累計 1100」輸入 1250-1100，會自動算出 150。")
+            Text(cumulative
+                 ? "到 iPhone「設定 → 行動服務」，把各 App 目前顯示的累計數字填進來（1 GB 請填 1000 MB）。第一次只是記下起點，之後每次填新的累計，差額會自動加進今天。"
+                 : "直接填入今天這個 App 用了多少 MB。欄位可輸入算式，例如「今天累計 1250 − 昨天累計 1100」輸入 1250-1100。")
                 .font(.caption).foregroundColor(.secondary)
                 .padding(.top, 4)
         }
@@ -242,6 +291,9 @@ struct HistoryView: View {
                     }
                 }
                 .card()
+
+                // 每日趨勢圖
+                TrendCard(model: model)
 
                 // 各 App 合計
                 VStack(alignment: .leading, spacing: 6) {

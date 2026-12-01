@@ -16,6 +16,7 @@ extension TrafficStore {
         if (1...31).contains(settings.resetDay) { d.settings.resetDay = settings.resetDay }
         d.settings.notifyAlerts = settings.notifyAlerts
         d.settings.dailyReminder = settings.dailyReminder
+        d.settings.weeklySummary = settings.weeklySummary
         d.settings.reminderHour = min(max(settings.reminderHour, 0), 23)
         if settings.dailyLimitMB.isFinite && settings.dailyLimitMB >= 0 { d.settings.dailyLimitMB = settings.dailyLimitMB }
         for (k, v) in opening where TrafficStore.isDate(k) && v.isFinite { d.opening[k] = v }
@@ -26,6 +27,7 @@ extension TrafficStore {
             for (n, v) in apps where n != "__proto__" && v.isFinite && v > 0 { clean[n] = v }
             if !clean.isEmpty { d.appUsage[k] = clean }
         }
+        for (n, v) in lastCum where n != "__proto__" && v.isFinite && v >= 0 { d.lastCum[n] = v }
         d.sentAlerts = sentAlerts
         return d
     }
@@ -89,8 +91,10 @@ enum Backup {
         s.lastBoot = current.lastBoot
         s.settings.notifyAlerts = current.settings.notifyAlerts
         s.settings.dailyReminder = current.settings.dailyReminder
+        s.settings.weeklySummary = current.settings.weeklySummary
         s.settings.reminderHour = current.settings.reminderHour
         s.settings.dailyLimitMB = current.settings.dailyLimitMB
+        s.lastCum = current.lastCum
         s.sentAlerts = current.sentAlerts
         return (s.sanitized(), .pwa)
     }
@@ -171,7 +175,8 @@ struct NotificationSection: View {
         model.apply(s)
         let st = model.store.settings
         NotificationManager.shared.scheduleDailyReminder(enabled: st.dailyReminder, hour: st.reminderHour)
-        if st.notifyAlerts || st.dailyReminder {
+        NotificationManager.shared.scheduleWeeklySummary(model.store)
+        if st.notifyAlerts || st.dailyReminder || st.weeklySummary {
             NotificationManager.shared.requestAuthorization { granted in
                 status = granted ? "" : "⚠️ 通知權限被拒絕，請到 iPhone「設定 → 通知 → 流量管家」開啟。"
             }
@@ -185,6 +190,9 @@ struct NotificationSection: View {
             Toggle("用量警告通知", isOn: Binding(
                 get: { model.store.settings.notifyAlerts },
                 set: { v in update { $0.notifyAlerts = v } }))
+            Toggle("每週總結（週日 21:00）", isOn: Binding(
+                get: { model.store.settings.weeklySummary },
+                set: { v in update { $0.weeklySummary = v } }))
             Toggle("每日提醒", isOn: Binding(
                 get: { model.store.settings.dailyReminder },
                 set: { v in update { $0.dailyReminder = v } }))
