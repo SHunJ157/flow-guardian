@@ -419,6 +419,22 @@ struct SettingsView: View {
                 Button("儲存") { save() }
                 if !msg.isEmpty { Text(msg).font(.footnote) }
             }
+            Section(footer: Text("如果今天的用量其實是好幾天累積的（例如很久沒打開 App），可以把今天的數字移到「校正量」。剩餘流量不變，只是不再算成今天用的。")) {
+                Button("把今日已用移到校正量（不算今天）") {
+                    var s = model.store
+                    let c = makeContext(s)
+                    if let v = s.days[c.todayStr], v > 0 {
+                        s.opening[c.startStr, default: 0] += v
+                        s.days.removeValue(forKey: c.todayStr)
+                        s.quotas.removeValue(forKey: c.todayStr)
+                        model.apply(s)
+                        fill()
+                        msg = "✅ 已把 \(fmt(v)) MB 移到校正量"
+                    } else {
+                        msg = "今天還沒有用量可以移動"
+                    }
+                }
+            }
             NotificationSection(model: model)
             BackupSection(model: model, onRestored: { fill() })
         }

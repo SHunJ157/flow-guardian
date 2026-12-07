@@ -11,6 +11,7 @@ extension TrafficStore {
     func sanitized() -> TrafficStore {
         var d = TrafficStore()
         d.lastReading = lastReading
+        d.lastSyncKey = lastSyncKey
         d.lastBoot = (lastBoot ?? 0).isFinite ? lastBoot : nil
         if settings.monthlyMB.isFinite && settings.monthlyMB > 0 { d.settings.monthlyMB = settings.monthlyMB }
         if (1...31).contains(settings.resetDay) { d.settings.resetDay = settings.resetDay }
@@ -88,6 +89,7 @@ enum Backup {
         }
         // 保留這支手機目前的流量計數基準與通知設定
         s.lastReading = current.lastReading
+        s.lastSyncKey = current.lastSyncKey
         s.lastBoot = current.lastBoot
         s.settings.notifyAlerts = current.settings.notifyAlerts
         s.settings.dailyReminder = current.settings.dailyReminder

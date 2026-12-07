@@ -65,6 +65,7 @@ struct SessionMark: Codable {
 struct TrafficStore: Codable {
     var lastReading: UInt64? = nil
     var lastBoot: Double? = nil
+    var lastSyncKey: String? = nil         // 上次更新用量是哪一天（"yyyy-MM-dd"）
     var days: [String: Double] = [:]      // "2026-11-29" -> 當天自動統計的 MB
     var settings = PlanSettings()
     var opening: [String: Double] = [:]   // 週期起始日 -> 開始統計前已用／校正量
@@ -81,6 +82,7 @@ struct TrafficStore: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         lastReading = try c.decodeIfPresent(UInt64.self, forKey: .lastReading)
         lastBoot = try c.decodeIfPresent(Double.self, forKey: .lastBoot)
+        lastSyncKey = try c.decodeIfPresent(String.self, forKey: .lastSyncKey)
         days = try c.decodeIfPresent([String: Double].self, forKey: .days) ?? [:]
         settings = try c.decodeIfPresent(PlanSettings.self, forKey: .settings) ?? PlanSettings()
         opening = try c.decodeIfPresent([String: Double].self, forKey: .opening) ?? [:]
@@ -155,6 +157,28 @@ func syncUsage(_ store: inout TrafficStore, todayKey: String) -> SyncResult {
     store.lastReading = now
     store.lastBoot = boot
     let mb = Double(delta) / 1_000_000
-    if mb > 0 { store.days[todayKey, default: 0] += mb }
+
+    // 距離上次更新幾天？
+    var gap = 0
+    if let lk = store.lastSyncKey {
+        let a = lk.split(separator: "-").compactMap { Int($0) }
+        let b = todayKey.split(separator: "-").compactMap { Int($0) }
+        if a.count == 3 && b.count == 3 {
+            gap = Calc.days(Calc.date(a[0], a[1] - 1, a[2]), Calc.date(b[0], b[1] - 1, b[2]))
+        }
+    }
+
+    if mb > 0 {
+        if gap >= 2 {
+            // 超過一天沒更新：不知道是哪一天用的，不能全算在今天，改記成校正量
+            let cyc = Calc.cycle(today: Calc.todayUTC(), resetDay: store.settings.resetDay)
+            store.opening[Calc.iso(cyc.start), default: 0] += mb
+            note += (note.isEmpty ? "" : " ") +
+                "已經 \(gap) 天沒更新，這段期間的 \(Int(mb.rounded())) MB 無法分到哪一天，已計入「開始記錄前已用／校正」，不算進今天。"
+        } else {
+            store.days[todayKey, default: 0] += mb
+        }
+    }
+    store.lastSyncKey = todayKey
     return SyncResult(deltaMB: mb, note: note)
 }
